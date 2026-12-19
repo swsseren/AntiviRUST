@@ -153,8 +153,12 @@ impl UiRect {
 #[derive(Debug, Clone, Copy)]
 pub struct Layout {
     pub header: UiRect,
+    pub header_icon_box: UiRect,
     pub toolbar_card: UiRect,
     pub path_label: UiRect,
+    pub logo_label: UiRect,
+    pub logo_btn_01b: UiRect,
+    pub logo_btn_01a: UiRect,
     pub path_edit: UiRect,
     pub btn_browse: UiRect,
     pub btn_scan: UiRect,
@@ -183,13 +187,19 @@ impl Layout {
         let inner_pad = scale_px(12, dpi);
         let header_h = scale_px(68, dpi);
         let footer_h = scale_px(40, dpi);
-        let toolbar_h = scale_px(68, dpi);
+        let toolbar_h = scale_px(76, dpi);
         let kpi_h = scale_px(76, dpi);
         let card_title_h = scale_px(28, dpi);
         let btn_h = scale_px(32, dpi);
         let filter_h = scale_px(26, dpi);
 
         let header = UiRect::new(0, 0, cw, header_h);
+        let header_icon_box = UiRect::new(
+            scale_px(16, dpi),
+            scale_px(12, dpi),
+            scale_px(44, dpi),
+            scale_px(44, dpi),
+        );
         let footer = UiRect::new(0, ch - footer_h, cw, footer_h);
 
         let content_x = pad;
@@ -198,14 +208,40 @@ impl Layout {
         let toolbar_y = header.bottom() + gap;
         let toolbar_card = UiRect::new(content_x, toolbar_y, content_w, toolbar_h);
 
+        let top_row_y = toolbar_card.y + scale_px(6, dpi);
+        let logo_btn_h = scale_px(24, dpi);
+        let logo_btn_w = scale_px(88, dpi);
+        let logo_gap = scale_px(6, dpi);
+        let logo_label_w = scale_px(42, dpi);
+        let logo_btn_01a = UiRect::new(
+            toolbar_card.right() - inner_pad - logo_btn_w,
+            top_row_y,
+            logo_btn_w,
+            logo_btn_h,
+        );
+        let logo_btn_01b = UiRect::new(
+            logo_btn_01a.x - logo_gap - logo_btn_w,
+            top_row_y,
+            logo_btn_w,
+            logo_btn_h,
+        );
+        let logo_label = UiRect::new(
+            logo_btn_01b.x - logo_gap - logo_label_w,
+            top_row_y + scale_px(3, dpi),
+            logo_label_w,
+            scale_px(18, dpi),
+        );
+
         let row_label_h = scale_px(18, dpi);
+        let max_path_label_w =
+            (logo_label.x - logo_gap - (toolbar_card.x + inner_pad)).max(scale_px(80, dpi));
         let path_label = UiRect::new(
             toolbar_card.x + inner_pad,
-            toolbar_card.y + scale_px(7, dpi),
-            scale_px(260, dpi),
+            top_row_y + scale_px(3, dpi),
+            scale_px(260, dpi).min(max_path_label_w),
             row_label_h,
         );
-        let controls_y = toolbar_card.y + scale_px(27, dpi);
+        let controls_y = toolbar_card.y + scale_px(36, dpi);
         let btn_gap = scale_px(8, dpi);
         let w_browse = scale_px(100, dpi);
         let w_scan = scale_px(78, dpi);
@@ -306,8 +342,12 @@ impl Layout {
 
         Self {
             header,
+            header_icon_box,
             toolbar_card,
             path_label,
+            logo_label,
+            logo_btn_01b,
+            logo_btn_01a,
             path_edit,
             btn_browse,
             btn_scan,
@@ -395,6 +435,15 @@ mod tests {
                         );
                     }
                 }
+                assert!(
+                    l.header_icon_box.w > 0
+                        && l.header_icon_box.h > 0
+                        && l.header_icon_box.x >= l.header.x
+                        && l.header_icon_box.y >= l.header.y
+                        && l.header_icon_box.right() <= l.header.right()
+                        && l.header_icon_box.bottom() <= l.header.bottom()
+                );
+                let top_row_items = [l.path_label, l.logo_label, l.logo_btn_01b, l.logo_btn_01a];
                 let toolbar_items = [
                     l.path_edit,
                     l.btn_browse,
@@ -403,9 +452,29 @@ mod tests {
                     l.btn_stop,
                     l.btn_hide,
                 ];
+                for (i, a) in top_row_items.iter().enumerate() {
+                    assert!(a.w > 0 && a.h > 0);
+                    assert!(
+                        a.x >= l.toolbar_card.x
+                            && a.y >= l.toolbar_card.y
+                            && a.right() <= l.toolbar_card.right()
+                            && a.bottom() <= l.toolbar_card.bottom(),
+                        "top row item {i} out of bounds at dpi={dpi} {cw}x{ch}"
+                    );
+                    for b in top_row_items.iter().skip(i + 1) {
+                        assert!(!a.intersects(*b), "top row overlap at dpi={dpi} {cw}x{ch}");
+                    }
+                    for b in &toolbar_items {
+                        assert!(
+                            !a.intersects(*b),
+                            "top row item {i} overlaps controls at dpi={dpi} {cw}x{ch}"
+                        );
+                    }
+                }
                 for (i, a) in toolbar_items.iter().enumerate() {
                     assert!(a.w > 0 && a.h > 0);
                     assert!(a.right() <= l.toolbar_card.right());
+                    assert!(a.bottom() <= l.toolbar_card.bottom());
                     for b in toolbar_items.iter().skip(i + 1) {
                         assert!(!a.intersects(*b));
                     }

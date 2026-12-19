@@ -1,5 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+#[path = "antivirust/brand.rs"]
+mod brand;
 #[path = "antivirust/model.rs"]
 mod model;
 #[path = "antivirust/runner.rs"]

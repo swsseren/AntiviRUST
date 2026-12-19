@@ -72,6 +72,10 @@ use windows::{
 };
 
 use super::{
+    brand::{
+        ActiveVariantIcons, LogoPreferenceStore, LogoVariant, RegistryLogoStore, SelectorPreviews,
+        load_logo_variant, save_logo_variant,
+    },
     model::{AppStatus, DashboardState, Finding, FindingFilter, GuardMode, sanitize_display_text},
     runner::{
         ActiveRun, WorkerEvent, format_os_path, spawn_guard_run, validate_local_watch_dir,
@@ -103,6 +107,8 @@ const IDC_BTN_SCAN: usize = 103;
 const IDC_BTN_PLAN: usize = 104;
 const IDC_BTN_STOP: usize = 105;
 const IDC_BTN_HIDE: usize = 106;
+const IDC_BTN_LOGO_01B: usize = 107;
+const IDC_BTN_LOGO_01A: usize = 108;
 const IDC_FILTER_ALL: usize = 110;
 const IDC_FILTER_HIGH: usize = 111;
 const IDC_FILTER_MED: usize = 112;
@@ -226,6 +232,8 @@ struct Controls {
     btn_plan: HWND,
     btn_stop: HWND,
     btn_hide: HWND,
+    btn_logo_01b: HWND,
+    btn_logo_01a: HWND,
     filter_btns: [HWND; 5],
     findings_list: HWND,
     detail_edit: HWND,
@@ -234,7 +242,7 @@ struct Controls {
 }
 
 impl Controls {
-    fn all_font_targets(&self) -> [HWND; 14] {
+    fn all_font_targets(&self) -> [HWND; 16] {
         [
             self.path_edit,
             self.btn_browse,
@@ -242,6 +250,8 @@ impl Controls {
             self.btn_plan,
             self.btn_stop,
             self.btn_hide,
+            self.btn_logo_01b,
+            self.btn_logo_01a,
             self.filter_btns[0],
             self.filter_btns[1],
             self.filter_btns[2],
@@ -260,7 +270,10 @@ struct AppData {
     palette: Palette,
     fonts: OwnedFonts,
     brushes: OwnedBrushes,
-    shield_icon: HICON,
+    fallback_icon: HICON,
+    active_icons: ActiveVariantIcons,
+    previews: SelectorPreviews,
+    pref_store: Box<dyn LogoPreferenceStore>,
     controls: Option<Controls>,
     state: DashboardState,
     sibling_pin: Option<Digest>,
@@ -310,7 +323,7 @@ pub fn run_desktop_app() -> Result<()> {
     init_common_controls();
     let _com = ComGuard::init_sta();
 
-    let (hwnd, hinst, class_name) = create_main_window(false)?;
+    let (hwnd, hinst, class_name) = create_main_window(false, Box::new(RegistryLogoStore))?;
     // SAFETY: `hwnd` is a newly created visible desktop window.
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -348,12 +361,15 @@ fn current_system_dpi() -> u32 {
     if d == 0 { 96 } else { d }
 }
 
-fn create_main_window(smoke_mode: bool) -> Result<(HWND, HINSTANCE, Vec<u16>)> {
+fn create_main_window(
+    smoke_mode: bool,
+    pref_store: Box<dyn LogoPreferenceStore>,
+) -> Result<(HWND, HINSTANCE, Vec<u16>)> {
     // SAFETY: Null module name returns the current executable module handle.
     let hmod = unsafe { GetModuleHandleW(None) }.context("GetModuleHandleW")?;
     let hinst = HINSTANCE(hmod.0);
-    // SAFETY: Loads the built-in Windows stock shield icon (`IDI_SHIELD`).
-    let shield_icon = unsafe { LoadIconW(None, IDI_SHIELD) }.unwrap_or_default();
+    // SAFETY: Loads the shared Windows stock shield icon (`IDI_SHIELD`) only as a non-owned fallback.
+    let fallback_icon = unsafe { LoadIconW(None, IDI_SHIELD) }.unwrap_or_default();
     // SAFETY: Loads the standard arrow cursor (`IDC_ARROW`).
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
 
@@ -361,6 +377,10 @@ fn create_main_window(smoke_mode: bool) -> Result<(HWND, HINSTANCE, Vec<u16>)> {
     let title = to_wide_null(WINDOW_TITLE);
     let palette = Palette::navy_teal();
     let dpi = current_system_dpi();
+    // Read-only preference load on startup; never writes or creates registry keys here.
+    let initial_variant = load_logo_variant(pref_store.as_ref());
+    let active_icons = ActiveVariantIcons::create(initial_variant, dpi, fallback_icon);
+    let previews = SelectorPreviews::create(dpi, fallback_icon);
     // SAFETY: Plain COLORREF brush for window class background.
     let bg_brush = unsafe { CreateSolidBrush(palette.bg_app) };
 
@@ -369,8 +389,8 @@ fn create_main_window(smoke_mode: bool) -> Result<(HWND, HINSTANCE, Vec<u16>)> {
         style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinst,
-        hIcon: shield_icon,
-        hIconSm: shield_icon,
+        hIcon: HICON::default(),
+        hIconSm: HICON::default(),
         hCursor: cursor,
         hbrBackground: bg_brush,
         lpszClassName: PCWSTR(class_name.as_ptr()),
@@ -392,6 +412,10 @@ fn create_main_window(smoke_mode: bool) -> Result<(HWND, HINSTANCE, Vec<u16>)> {
     }
 
     let (win_w, win_h) = default_window_size(dpi);
+    let state = DashboardState {
+        logo_variant: initial_variant,
+        ..DashboardState::default()
+    };
     let app = Box::new(AppWindow {
         data: RefCell::new(AppData {
             hwnd: HWND::default(),
@@ -399,9 +423,12 @@ fn create_main_window(smoke_mode: bool) -> Result<(HWND, HINSTANCE, Vec<u16>)> {
             palette,
             fonts: OwnedFonts::create(dpi),
             brushes: OwnedBrushes::create(&palette),
-            shield_icon,
+            fallback_icon,
+            active_icons,
+            previews,
+            pref_store,
             controls: None,
-            state: DashboardState::default(),
+            state,
             sibling_pin: None,
             active_run: None,
             rx: None,
@@ -443,21 +470,6 @@ fn create_main_window(smoke_mode: bool) -> Result<(HWND, HINSTANCE, Vec<u16>)> {
     }
 
     apply_dark_titlebar(hwnd, &palette);
-    // SAFETY: Assigns stock shield icon to both large and small caption slots.
-    unsafe {
-        let _ = SendMessageW(
-            hwnd,
-            WM_SETICON,
-            Some(WPARAM(ICON_BIG as usize)),
-            Some(LPARAM(shield_icon.0 as isize)),
-        );
-        let _ = SendMessageW(
-            hwnd,
-            WM_SETICON,
-            Some(WPARAM(ICON_SMALL as usize)),
-            Some(LPARAM(shield_icon.0 as isize)),
-        );
-    }
 
     // SAFETY: `hwnd` is live and `app_ptr` was stored in GWLP_USERDATA above.
     let dpi_win = unsafe { GetDpiForWindow(hwnd) };
@@ -467,11 +479,24 @@ fn create_main_window(smoke_mode: bool) -> Result<(HWND, HINSTANCE, Vec<u16>)> {
     let app_ref = unsafe { &*app_ptr };
     app_ref.with_mut(|d| {
         d.hwnd = hwnd;
-        d.dpi = actual_dpi;
-        d.fonts = OwnedFonts::create(actual_dpi);
+        if actual_dpi != d.dpi {
+            d.dpi = actual_dpi;
+            d.fonts = OwnedFonts::create(actual_dpi);
+            let new_icons =
+                ActiveVariantIcons::create(d.state.logo_variant, actual_dpi, d.fallback_icon);
+            let new_previews = SelectorPreviews::create(actual_dpi, d.fallback_icon);
+            apply_window_icons(hwnd, &new_icons);
+            d.active_icons = new_icons;
+            d.previews = new_previews;
+        } else {
+            apply_window_icons(hwnd, &d.active_icons);
+        }
         d.state.log.push(
             now_ms(),
-            "AntiviRUST çevrimdışı gözlem paneli başlatıldı (dry_run=true).",
+            &format!(
+                "AntiviRUST çevrimdışı gözlem paneli başlatıldı (dry_run=true, logo: {}).",
+                d.state.logo_variant.display_name()
+            ),
         );
         if !smoke_mode {
             match verify_sibling_core_guard(None) {
@@ -507,7 +532,7 @@ fn create_main_window(smoke_mode: bool) -> Result<(HWND, HINSTANCE, Vec<u16>)> {
 
     if !smoke_mode {
         app_ref.with_mut(|d| {
-            let mut tray = TrayIcon::new(hwnd, shield_icon);
+            let mut tray = TrayIcon::new(hwnd, d.active_icons.small.raw());
             let tip = format_tray_tooltip(
                 d.state.status.label_tr(),
                 d.state.counts.high_count,
@@ -533,6 +558,42 @@ fn create_main_window(smoke_mode: bool) -> Result<(HWND, HINSTANCE, Vec<u16>)> {
     });
 
     Ok((hwnd, hinst, class_name))
+}
+
+fn apply_window_icons(hwnd: HWND, icons: &ActiveVariantIcons) {
+    // SAFETY: `hwnd` is live and both icon handles remain owned (or shared) for the window lifetime.
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(icons.big.raw().0 as isize)),
+        );
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(icons.small.raw().0 as isize)),
+        );
+    }
+}
+
+fn clear_window_icons(hwnd: HWND) {
+    // SAFETY: Detaches window icons before OwnedIcon handles are destroyed in WM_NCDESTROY.
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(0)),
+        );
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(0)),
+        );
+    }
 }
 
 fn apply_dark_titlebar(hwnd: HWND, p: &Palette) {
@@ -649,6 +710,27 @@ fn create_child_controls(hwnd: HWND, hinst: HINSTANCE, app: &AppWindow) -> Resul
         0,
         IDC_BTN_HIDE,
     )?;
+    let initial_variant = app
+        .with_ref(|d| d.state.logo_variant)
+        .unwrap_or(LogoVariant::ForgeShield01B);
+    let btn_logo_01b = create_child(
+        hwnd,
+        hinst,
+        "BUTTON",
+        LogoVariant::ForgeShield01B.accessible_name(initial_variant == LogoVariant::ForgeShield01B),
+        owner_btn,
+        0,
+        IDC_BTN_LOGO_01B,
+    )?;
+    let btn_logo_01a = create_child(
+        hwnd,
+        hinst,
+        "BUTTON",
+        LogoVariant::RustArmor01A.accessible_name(initial_variant == LogoVariant::RustArmor01A),
+        owner_btn,
+        0,
+        IDC_BTN_LOGO_01A,
+    )?;
 
     let filter_btns = [
         create_child(hwnd, hinst, "BUTTON", "Tümü", owner_btn, 0, IDC_FILTER_ALL)?,
@@ -716,6 +798,8 @@ fn create_child_controls(hwnd: HWND, hinst: HINSTANCE, app: &AppWindow) -> Resul
             btn_plan,
             btn_stop,
             btn_hide,
+            btn_logo_01b,
+            btn_logo_01a,
             filter_btns,
             findings_list,
             detail_edit,
@@ -782,6 +866,8 @@ fn apply_layout(d: &AppData) {
     place(c.btn_plan, l.btn_plan);
     place(c.btn_stop, l.btn_stop);
     place(c.btn_hide, l.btn_hide);
+    place(c.btn_logo_01b, l.logo_btn_01b);
+    place(c.btn_logo_01a, l.logo_btn_01a);
     for (btn, r) in c.filter_btns.iter().zip(l.filter_btns.iter()) {
         place(*btn, *r);
     }
@@ -906,11 +992,29 @@ fn sync_controls_from_state(d: &mut AppData) {
                 let _ = InvalidateRect(Some(b), None, false);
             }
         }
-        for b in [c.btn_browse, c.btn_scan, c.btn_plan, c.btn_stop, c.btn_hide] {
-            // SAFETY: Repaints action buttons so enabled/disabled colors update.
+        for b in [
+            c.btn_browse,
+            c.btn_scan,
+            c.btn_plan,
+            c.btn_stop,
+            c.btn_hide,
+            c.btn_logo_01b,
+            c.btn_logo_01a,
+        ] {
+            // SAFETY: Repaints action and selector buttons so state/selection colors update.
             unsafe {
                 let _ = InvalidateRect(Some(b), None, false);
             }
+        }
+        let label_01b = LogoVariant::ForgeShield01B
+            .accessible_name(d.state.logo_variant == LogoVariant::ForgeShield01B);
+        if get_window_text(c.btn_logo_01b) != label_01b {
+            set_window_text(c.btn_logo_01b, label_01b);
+        }
+        let label_01a = LogoVariant::RustArmor01A
+            .accessible_name(d.state.logo_variant == LogoVariant::RustArmor01A);
+        if get_window_text(c.btn_logo_01a) != label_01a {
+            set_window_text(c.btn_logo_01a, label_01a);
         }
     }
     if let Some(ref mut tray) = d.tray {
@@ -935,6 +1039,45 @@ fn update_detail_only(d: &AppData) {
             .map_or_else(|| d.state.default_guidance_text(), format_finding_detail);
         set_window_text(c.detail_edit, &detail);
     }
+}
+
+fn select_logo_variant(d: &mut AppData, variant: LogoVariant) {
+    let saved = save_logo_variant(d.pref_store.as_mut(), variant);
+    let changed = d.state.logo_variant != variant || d.active_icons.variant != variant;
+    d.state.logo_variant = variant;
+
+    if changed {
+        let new_icons = ActiveVariantIcons::create(variant, d.dpi, d.fallback_icon);
+        apply_window_icons(d.hwnd, &new_icons);
+        if let Some(ref mut tray) = d.tray {
+            let tip = format_tray_tooltip(
+                d.state.status.label_tr(),
+                d.state.counts.high_count,
+                d.state.background_enabled,
+            );
+            tray.update_icon(new_icons.small.raw(), &tip);
+        }
+        // Drop old icons strictly after HWND and tray stop referencing them.
+        d.active_icons = new_icons;
+        d.state.log.push(
+            now_ms(),
+            &format!("Logo değiştirildi: {}.", variant.display_name()),
+        );
+    } else if saved.is_ok() {
+        d.state.log.push(
+            now_ms(),
+            &format!("Logo tercihi kaydedildi: {}.", variant.display_name()),
+        );
+    }
+
+    if let Err(err) = saved {
+        d.state.log.push(
+            now_ms(),
+            &format!("Logo tercihi kaydedilemedi (yalnızca bu oturumda uygulanır): {err}"),
+        );
+    }
+
+    sync_controls_from_state(d);
 }
 
 fn start_scan(d: &mut AppData, mode: GuardMode) {
@@ -1356,12 +1499,7 @@ fn paint_dashboard(d: &AppData, hdc: HDC, cw: i32, ch: i32) {
         1,
     );
 
-    let icon_box = UiRect::new(
-        scale_px(16, d.dpi),
-        scale_px(12, d.dpi),
-        scale_px(44, d.dpi),
-        scale_px(44, d.dpi),
-    );
+    let icon_box = l.header_icon_box;
     draw_round_card(
         hdc,
         icon_box,
@@ -1369,15 +1507,16 @@ fn paint_dashboard(d: &AppData, hdc: HDC, cw: i32, ch: i32) {
         p.teal_fill,
         scale_px(10, d.dpi),
     );
-    let ic_sz = scale_px(26, d.dpi);
-    if !d.shield_icon.is_invalid() {
-        // SAFETY: Draws stock shield icon centered inside the icon badge when valid.
+    let ic_sz = scale_px(36, d.dpi);
+    let header_icon = d.active_icons.header.raw();
+    if !header_icon.is_invalid() {
+        // SAFETY: Draws active brand shield icon centered inside the header preview badge.
         unsafe {
             let _ = DrawIconEx(
                 hdc,
                 icon_box.x + (icon_box.w - ic_sz) / 2,
                 icon_box.y + (icon_box.h - ic_sz) / 2,
-                d.shield_icon,
+                header_icon,
                 ic_sz,
                 ic_sz,
                 0,
@@ -1501,6 +1640,14 @@ fn paint_dashboard(d: &AppData, hdc: HDC, cw: i32, ch: i32) {
         d.fonts.small,
         p.text_secondary,
         DT_LEFT_FLAGS | DT_VCENTER_FLAGS | DT_SINGLELINE_FLAGS | DT_NOPREFIX_FLAGS,
+    );
+    draw_text(
+        hdc,
+        "Logo:",
+        l.logo_label,
+        d.fonts.small,
+        p.text_secondary,
+        DT_RIGHT_FLAGS | DT_VCENTER_FLAGS | DT_SINGLELINE_FLAGS | DT_NOPREFIX_FLAGS,
     );
 
     // KPI Cards
@@ -1758,6 +1905,114 @@ fn paint_dashboard(d: &AppData, hdc: HDC, cw: i32, ch: i32) {
     );
 }
 
+fn draw_logo_selector_button(
+    d: &AppData,
+    dis: &DRAWITEMSTRUCT,
+    variant: LogoVariant,
+    r: UiRect,
+    pressed: bool,
+    focused: bool,
+) {
+    let p = &d.palette;
+    let is_current = d.state.logo_variant == variant;
+    let fill = if pressed {
+        p.btn_sec_pressed
+    } else if is_current {
+        p.teal_badge_bg
+    } else {
+        p.bg_input
+    };
+    let border = if focused {
+        p.teal_accent
+    } else if is_current {
+        p.teal_fill
+    } else {
+        p.border
+    };
+    let fg = if is_current {
+        p.teal_accent
+    } else {
+        p.text_secondary
+    };
+    let font = if is_current {
+        d.fonts.body_bold
+    } else {
+        d.fonts.small
+    };
+
+    fill_solid(dis.hDC, r, p.bg_card);
+    draw_round_card(dis.hDC, r, fill, border, scale_px(6, d.dpi));
+
+    if is_current {
+        let bar_h = scale_px(2, d.dpi).max(2);
+        let bar_pad = scale_px(8, d.dpi);
+        fill_solid(
+            dis.hDC,
+            UiRect::new(
+                r.x + bar_pad,
+                r.bottom() - bar_h - 1,
+                (r.w - bar_pad * 2).max(1),
+                bar_h,
+            ),
+            p.teal_accent,
+        );
+    }
+
+    let ic_sz = scale_px(18, d.dpi).clamp(16, (r.h - 2).max(16));
+    let ic_x = r.x + scale_px(8, d.dpi);
+    let ic_y = r.y + (r.h - ic_sz) / 2;
+    let icon = d.previews.icon_for(variant);
+    if !icon.is_invalid() {
+        // SAFETY: Draws owned mini-preview icon centered vertically inside the selector button.
+        unsafe {
+            let _ = DrawIconEx(dis.hDC, ic_x, ic_y, icon, ic_sz, ic_sz, 0, None, DI_NORMAL);
+        }
+    }
+
+    let text_x = ic_x + ic_sz + scale_px(4, d.dpi);
+    let text_rect = UiRect::new(
+        text_x,
+        r.y,
+        (r.right() - scale_px(6, d.dpi) - text_x).max(1),
+        r.h,
+    );
+    draw_text(
+        dis.hDC,
+        variant.short_label(),
+        text_rect,
+        font,
+        fg,
+        DT_CENTER_FLAGS | DT_VCENTER_FLAGS | DT_SINGLELINE_FLAGS | DT_NOPREFIX_FLAGS,
+    );
+
+    if focused {
+        let inner = UiRect::new(r.x + 2, r.y + 2, (r.w - 4).max(1), (r.h - 4).max(1));
+        let focus_col = if is_current {
+            p.text_primary
+        } else {
+            p.teal_accent
+        };
+        // SAFETY: Draws an inner keyboard focus outline with a null brush and solid pen.
+        unsafe {
+            let pen = CreatePen(PS_SOLID, 1, focus_col);
+            let old_p = SelectObject(dis.hDC, HGDIOBJ(pen.0));
+            let old_b = SelectObject(dis.hDC, GetStockObject(NULL_BRUSH));
+            let _ = RoundRect(
+                dis.hDC,
+                inner.x,
+                inner.y,
+                inner.right(),
+                inner.bottom(),
+                scale_px(4, d.dpi),
+                scale_px(4, d.dpi),
+            );
+            let _ = SelectObject(dis.hDC, old_b);
+            let _ = SelectObject(dis.hDC, old_p);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+        }
+    }
+}
+
 fn draw_owner_button(d: &AppData, dis: &DRAWITEMSTRUCT) {
     let p = &d.palette;
     let id = dis.CtlID as usize;
@@ -1771,6 +2026,15 @@ fn draw_owner_button(d: &AppData, dis: &DRAWITEMSTRUCT) {
         dis.rcItem.right - dis.rcItem.left,
         dis.rcItem.bottom - dis.rcItem.top,
     );
+
+    if id == IDC_BTN_LOGO_01B {
+        draw_logo_selector_button(d, dis, LogoVariant::ForgeShield01B, r, selected, focused);
+        return;
+    }
+    if id == IDC_BTN_LOGO_01A {
+        draw_logo_selector_button(d, dis, LogoVariant::RustArmor01A, r, selected, focused);
+        return;
+    }
 
     let active_filter = match d.state.filter {
         FindingFilter::All => IDC_FILTER_ALL,
@@ -2093,6 +2357,12 @@ fn handle_command(hwnd: HWND, app: &AppWindow, id: usize, code: u32) {
         IDC_BTN_HIDE => {
             app.with_mut(hide_to_tray);
         }
+        IDC_BTN_LOGO_01B => {
+            app.with_mut(|d| select_logo_variant(d, LogoVariant::ForgeShield01B));
+        }
+        IDC_BTN_LOGO_01A => {
+            app.with_mut(|d| select_logo_variant(d, LogoVariant::RustArmor01A));
+        }
         IDC_FILTER_ALL => {
             app.with_mut(|d| {
                 d.state.set_filter(FindingFilter::All);
@@ -2264,6 +2534,21 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             app.with_mut(|d| {
                 d.dpi = new_dpi.clamp(96, 384);
                 d.fonts = OwnedFonts::create(d.dpi);
+                let new_icons =
+                    ActiveVariantIcons::create(d.state.logo_variant, d.dpi, d.fallback_icon);
+                let new_previews = SelectorPreviews::create(d.dpi, d.fallback_icon);
+                apply_window_icons(hwnd, &new_icons);
+                if let Some(ref mut tray) = d.tray {
+                    let tip = format_tray_tooltip(
+                        d.state.status.label_tr(),
+                        d.state.counts.high_count,
+                        d.state.background_enabled,
+                    );
+                    tray.update_icon(new_icons.small.raw(), &tip);
+                }
+                // Drop old DPI icons strictly after HWND and tray point to the new handles.
+                d.active_icons = new_icons;
+                d.previews = new_previews;
                 if let Some(ref c) = d.controls {
                     apply_fonts_to_controls(c, &d.fonts, d.dpi);
                 }
@@ -2485,6 +2770,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 }
                 d.tray = None;
             });
+            clear_window_icons(hwnd);
             // SAFETY: Exits the window's message loop cleanly.
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
@@ -2504,18 +2790,86 @@ mod tests {
         ReleaseDC,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        IsWindow, PM_REMOVE, PeekMessageW, WM_PRINT, WM_QUIT,
+        IsWindow, PM_REMOVE, PeekMessageW, WM_GETICON, WM_PRINT, WM_QUIT,
     };
+
+    fn render_window_dib(hwnd: HWND, cw: i32, ch: i32) -> Result<Vec<u32>> {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: cw,
+                biHeight: -ch,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        // SAFETY: Allocates an in-memory 32-bit top-down DIB section and renders the window into it.
+        unsafe {
+            let screen_dc = GetDC(Some(hwnd));
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .context("CreateDIBSection")?;
+            let old = SelectObject(mem_dc, HGDIOBJ(dib.0));
+            // PRF_CLIENT (0x04) | PRF_ERASEBKGND (0x08) | PRF_CHILDREN (0x10)
+            let _ = SendMessageW(
+                hwnd,
+                WM_PRINT,
+                Some(WPARAM(mem_dc.0 as usize)),
+                Some(LPARAM(0x04 | 0x08 | 0x10)),
+            );
+            let _ = GdiFlush();
+
+            let total = (cw as usize) * (ch as usize);
+            let out = if bits.is_null() {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(bits.cast::<u32>(), total).to_vec()
+            };
+            let _ = SelectObject(mem_dc, old);
+            let _ = DeleteObject(HGDIOBJ(dib.0));
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(Some(hwnd), screen_dc);
+            Ok(out)
+        }
+    }
+
+    fn extract_region(pixels: &[u32], cw: i32, ch: i32, r: UiRect) -> Vec<u32> {
+        let mut out = Vec::new();
+        let x0 = r.x.clamp(0, cw) as usize;
+        let x1 = r.right().clamp(0, cw) as usize;
+        let y0 = r.y.clamp(0, ch) as usize;
+        let y1 = r.bottom().clamp(0, ch) as usize;
+        let stride = cw as usize;
+        for y in y0..y1 {
+            out.extend_from_slice(&pixels[y * stride + x0..y * stride + x1]);
+        }
+        out
+    }
 
     #[test]
     fn ci_headless_gui_smoke() -> Result<()> {
         enable_dpi_awareness();
         init_common_controls();
 
-        let (hwnd, hinst, class_name) = create_main_window(true)?;
+        let mem_store = super::super::brand::MemoryLogoStore::new(None);
+        let (hwnd, hinst, class_name) =
+            create_main_window(true, Box::new(mem_store.clone_handle()))?;
+        assert_eq!(mem_store.save_calls(), 0);
         // Populate with synthetic CI-only test findings (never used in release builds).
+        let mut win_dpi = 96u32;
         if let Some(app) = get_app(hwnd) {
             app.with_mut(|d| {
+                win_dpi = d.dpi;
+                assert_eq!(d.state.logo_variant, LogoVariant::ForgeShield01B);
+                assert_eq!(d.active_icons.variant, LogoVariant::ForgeShield01B);
+                if let Some(ref c) = d.controls {
+                    assert!(get_window_text(c.btn_logo_01b).contains("seçili"));
+                    assert!(!get_window_text(c.btn_logo_01a).contains("seçili"));
+                }
                 d.state
                     .begin_run(GuardMode::OnceWatch, 3_661_000, r"D:\ci-synthetic\watch");
                 if let Ok(p) = super::super::model::parse_guard_event_line(
@@ -2550,63 +2904,99 @@ mod tests {
         unsafe { GetClientRect(hwnd, &mut rc) }.context("GetClientRect")?;
         let cw = (rc.right - rc.left).max(1);
         let ch = (rc.bottom - rc.top).max(1);
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: cw,
-                biHeight: -ch,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        // SAFETY: Allocates an in-memory 32-bit top-down DIB section and renders the window into it.
-        let (distinct_colors, non_bg_pixels) = unsafe {
-            let screen_dc = GetDC(Some(hwnd));
-            let mem_dc = CreateCompatibleDC(Some(screen_dc));
-            let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-                .context("CreateDIBSection")?;
-            let old = SelectObject(mem_dc, HGDIOBJ(dib.0));
-            // PRF_CLIENT (0x04) | PRF_ERASEBKGND (0x08) | PRF_CHILDREN (0x10)
-            let _ = SendMessageW(
-                hwnd,
-                WM_PRINT,
-                Some(WPARAM(mem_dc.0 as usize)),
-                Some(LPARAM(0x04 | 0x08 | 0x10)),
-            );
-            let _ = GdiFlush();
-
-            let total = (cw as usize) * (ch as usize);
-            let mut distinct = HashSet::new();
-            let mut non_bg = 0usize;
-            if !bits.is_null() {
-                let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), total);
-                let bg = pixels.first().copied().unwrap_or(0);
-                for &px in pixels.iter().step_by(7) {
-                    let rgb_only = px & 0x00FF_FFFF;
-                    distinct.insert(rgb_only);
-                    if rgb_only != (bg & 0x00FF_FFFF) {
-                        non_bg += 1;
-                    }
-                }
+        let pixels_01b = render_window_dib(hwnd, cw, ch)?;
+        let mut distinct = HashSet::new();
+        let mut non_bg_pixels = 0usize;
+        let bg = pixels_01b.first().copied().unwrap_or(0) & 0x00FF_FFFF;
+        for &px in pixels_01b.iter().step_by(7) {
+            let rgb_only = px & 0x00FF_FFFF;
+            distinct.insert(rgb_only);
+            if rgb_only != bg {
+                non_bg_pixels += 1;
             }
-            let _ = SelectObject(mem_dc, old);
-            let _ = DeleteObject(HGDIOBJ(dib.0));
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(Some(hwnd), screen_dc);
-            (distinct.len(), non_bg)
-        };
-
+        }
         assert!(
-            distinct_colors >= 6,
-            "offscreen paint produced too few distinct colors: {distinct_colors}"
+            distinct.len() >= 6,
+            "offscreen paint produced too few distinct colors: {}",
+            distinct.len()
         );
         assert!(
             non_bg_pixels > 500,
             "offscreen paint looked mostly blank: {non_bg_pixels}"
+        );
+
+        // SAFETY: Queries runtime window icons assigned via WM_SETICON for default 01B.
+        let (big_01b, small_01b) = unsafe {
+            (
+                SendMessageW(
+                    hwnd,
+                    WM_GETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(0)),
+                )
+                .0,
+                SendMessageW(
+                    hwnd,
+                    WM_GETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(0)),
+                )
+                .0,
+            )
+        };
+        assert_ne!(big_01b, 0);
+        assert_ne!(small_01b, 0);
+
+        let header_box = Layout::compute(cw, ch, win_dpi).header_icon_box;
+        let header_01b = extract_region(&pixels_01b, cw, ch, header_box);
+
+        // Switch logo to 01A using the real selector command path (memory backend only).
+        if let Some(app) = get_app(hwnd) {
+            handle_command(hwnd, app, IDC_BTN_LOGO_01A, 0);
+            app.with_ref(|d| {
+                assert_eq!(d.state.logo_variant, LogoVariant::RustArmor01A);
+                assert_eq!(d.active_icons.variant, LogoVariant::RustArmor01A);
+                if let Some(ref c) = d.controls {
+                    assert!(get_window_text(c.btn_logo_01a).contains("seçili"));
+                    assert!(!get_window_text(c.btn_logo_01b).contains("seçili"));
+                }
+            });
+        }
+        assert_eq!(mem_store.save_calls(), 1);
+        assert_eq!(
+            mem_store.last_saved(),
+            Some(LogoVariant::RustArmor01A.to_dword())
+        );
+
+        // SAFETY: Queries runtime window icons assigned via WM_SETICON after switching to 01A.
+        let (big_01a, small_01a) = unsafe {
+            (
+                SendMessageW(
+                    hwnd,
+                    WM_GETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(0)),
+                )
+                .0,
+                SendMessageW(
+                    hwnd,
+                    WM_GETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(0)),
+                )
+                .0,
+            )
+        };
+        assert_ne!(big_01a, 0);
+        assert_ne!(small_01a, 0);
+        assert_ne!(big_01a, big_01b);
+        assert_ne!(small_01a, small_01b);
+
+        let pixels_01a = render_window_dib(hwnd, cw, ch)?;
+        let header_01a = extract_region(&pixels_01a, cw, ch, header_box);
+        assert_ne!(
+            header_01b, header_01a,
+            "header logo preview must update immediately when switching from 01B to 01A"
         );
 
         // SAFETY: Posts WM_CLOSE to close the hidden smoke-test window with timeout.

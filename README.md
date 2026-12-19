@@ -2,8 +2,8 @@
 
 AntiviRUST v0.1.0, Windows x64 için **taşınabilir**, **imzasız** ve yalnızca **çevrimdışı gözlem
 arayüzü** sunan erken önizleme sürümüdür. Bir antivirüs yerine geçmez ve koruma garantisi vermez.
-Kurulum yapılmaz, özel marka logosu daha sonraki sürümde eklenecektir (geçici olarak standart
-Windows kalkan simgesi kullanılır).
+Kurulum yapılmaz. Panelde gömülü iki kalkan logosu bulunur: varsayılan **`01B` (Forge Shield)** ve
+alternatif **`01A` (Rust Armor)**.
 
 ## Hızlı başlangıç (son kullanıcı)
 
@@ -23,7 +23,14 @@ Windows kalkan simgesi kullanılır).
    içeren bölümler reddedilir.
 6. **Gözlem başlatma:** `Tara` (`F5`) tek seferlik salt okunur gözlem yapar; `Kurtarma Planı`
    (`Ctrl+R`) salt okunur inceleme planı üretir; `Durdur` (`Esc`) etkin işlemi sonlandırır.
-7. **Sistem tepsisi ve çıkış (isteğe bağlı):** `Tepsiye Gizle` (`Ctrl+H`) veya pencereyi kapatma
+7. **Logo seçimi (`01B` / `01A`):** Araç çubuğunun sağ üstündeki `Logo:` yanından `01B` (varsayılan)
+   veya `01A` mini önizleme düğmelerini tıklayarak ya da `Tab` / `Shift+Tab` ve `Space` / `Enter`
+   ile seçebilirsiniz. Değişiklik başlık önizlemesinde, küçük/büyük çalışma zamanı pencere
+   simgelerinde ve sistem tepsisinde (Explorer yeniden başlatma sonrası geri ekleme dahil) anında
+   uygulanır. Yalnızca açık seçim yaptığınızda mevcut kullanıcı için
+   `HKCU\Software\AntiviRUST` altında `LogoVariant` (`REG_DWORD`: `0` = `01B`, `1` = `01A`)
+   kaydedilir; kayıt yoksa veya geçersizse `01B` kullanılır.
+8. **Sistem tepsisi ve çıkış (isteğe bağlı):** `Tepsiye Gizle` (`Ctrl+H`) veya pencereyi kapatma
    işlemi (tepsi simgesi eklendiyse) uygulamayı sistem tepsisine küçültür. `Gizliyken arka planda
    gözlem yap (60 sn)` kutucuğu **varsayılan olarak kapalıdır**; yalnızca siz açarsanız ve pencere
    gizliyse salt okunur tarama zamanlanır. Uygulamadan tamamen çıkmak için tepsi simgesine sağ
@@ -62,7 +69,7 @@ Windows kalkan simgesi kullanılır).
 
 ## Geliştirici ve tarihsel notlar
 
-Aşağıdaki bölümler kaynak kodun geliştirme aşamalarını (Faz 1–6) ve tarihsel tasarım notlarını
+Aşağıdaki bölümler kaynak kodun geliştirme aşamalarını (Faz 1–7) ve tarihsel tasarım notlarını
 belgeler. Son kullanıcı kullanımı için yukarıdaki `AntiviRUST v0.1.0` hızlı başlangıcını izleyin.
 
 ### Faz 1 (tarihsel gözlem özeti ve geliştirici derlemesi)
@@ -541,7 +548,9 @@ salt okunur kip ile başlatır:
   ancak bu kontrol imzalı yükleyicinin yerini tutmaz. Bu durum panel başlığında açıkça gösterilir.
 - **Yalnız gözlem:** Uygulama çevrimdışıdır, VirusTotal veya başka bir ağ hizmetine bağlanmaz,
   dosya silmez/taşımaz/karantinaya almaz ve otomatik kurtarma/müdahale yürütmez. Koruma garantisi
-  vermez; özel marka logosu yerine standart Windows kalkan simgesi (`IDI_SHIELD`) kullanılır.
+  vermez; Faz 6'daki geçici standart Windows kalkan simgesi Faz 7'de gömülü marka kalkanlarıyla
+  değiştirilmiştir (`IDI_SHIELD` yalnızca ikon oluşturma başarısız olursa paylaşılan yedek olarak
+  kullanılır).
 - **Sistem tepsisi ve arka plan gözlemi:** `Shell_NotifyIconW` ile gerçek tepsi simgesi oluşturulur
   ve Explorer yeniden başlattığında (`TaskbarCreated`) geri yüklenir. `Gizliyken arka planda gözlem
   yap (60 sn)` kutucuğu varsayılan olarak **kapalıdır**; yalnızca kullanıcı açıkça etkinleştirip
@@ -561,3 +570,33 @@ salt okunur kip ile başlatır:
   izole CI ortamında çalışır (ekran görüntüsü diske yazılmaz veya yüklenmez). Faz 6 kodu bu yerel
   oturumda derlenmemiş ve test edilmemiştir; doğrulama ekip çalıştırıcısı ve CI üzerinden
   beklemektedir.
+
+## Faz 7 · Gömülü marka logoları (`01B` / `01A`), seçici ve kullanıcı tercihi
+
+Faz 7'de kullanıcının seçtiği **`01B` Forge Shield (varsayılan)** ve **`01A` Rust Armor
+(alternatif)** kalkan logoları `crates/vt-worker/src/bin/antivirust/brand.rs` içinde saf Rust ile
+(408×470 koordinat uzayı, en-boy oranı korunmuş, ortalanmış, süper örneklemeli yumuşak kenarlı,
+önceden çarpılmış BGRA) gömülü olarak üretilir; metin/glifle veya hazır simgeyle çizilmez.
+
+- **Seçici ve erişilebilirlik:** Ana panel araç çubuğunda `Logo:` etiketi yanında `01B` ve `01A`
+  mini önizleme düğmeleri bulunur. Seçili ve odaklı durumlar ayrı görsel işaretlerle gösterilir;
+  düğmelerin erişilebilir adları seçime göre `(seçili)` ekini alır ve `Tab`/`Shift+Tab` ile
+  `Space`/`Enter` kullanılarak yönetilir.
+- **Anlık simge güncellemesi ve yaşam döngüsü:** Seçim değiştiğinde başlık önizlemesi,
+  `WM_SETICON` (`ICON_BIG` / `ICON_SMALL`) çalışma zamanı pencere simgeleri ve `Shell_NotifyIconW`
+  tepsi simgesi (`TaskbarCreated` sonrası geri ekleme dahil) anında güncellenir. Eski sahip olunan
+  `HICON` tutamaçları pencere ve tepsi yeni tutamaca geçtikten sonra serbest bırakılır; paylaşılan
+  yedek simge (`IDI_SHIELD`) asla yok edilmez. DPI değişiminde simgeler yeniden oluşturulur.
+- **Kalıcılık (yalnızca açık seçim):** `crates/vt-worker/Cargo.toml` içine yalnızca
+  `Win32_System_Registry` özelliği eklenmiştir. Başlangıçta `HKCU\Software\AntiviRUST` altındaki
+  `LogoVariant` (`REG_DWORD`: `0` = `01B`, `1` = `01A`) salt okunur denetlenir; anahtar veya değer
+  yoksa, türü/boyutu/sayısı geçersizse ya da okuma hatası olursa paniklemeden `01B` kullanılır.
+  Kayıt yalnızca kullanıcı açıkça `01B` veya `01A` seçtiğinde yazılır. Başlangıç kaydı
+  (`Run`/`RunOnce`) veya dosya yolu tutulmaz.
+- **Sınırlamalar ve doğrulama:** Bu faz yalnızca çalışma zamanı başlık, pencere ve tepsi simgelerini
+  günceller; EXE dosya/kısayol kaynak simgesi (`PE RT_ICON`) eklenmemiştir. `dry_run = true`,
+  çevrimdışı çalışma, yükseltme reddi ve mevcut güvenlik kontrolleri korunur. Birim ve
+  `ci_headless_gui_smoke` testleri bellek içi sahte kayıt backend'iyle çalışır (gerçek kayıt defteri
+  G/Ç yapılmaz). Faz 7 değişiklikleri bu oturumda derlenmemiş ve test edilmemiştir; doğrulama ekip
+  çalıştırıcısı (biçim/denetim/derleme/clippy/`test --no-run`) ve izole CI Windows koşucusu
+  üzerinden beklenmektedir.

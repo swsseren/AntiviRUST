@@ -65,6 +65,18 @@ impl TrayIcon {
         ok
     }
 
+    pub fn update_icon(&mut self, icon: HICON, tooltip: &str) {
+        // Keep the latest icon handle even if not yet installed so TaskbarCreated restores it.
+        self.icon = icon;
+        if !self.installed {
+            return;
+        }
+        let mut nid = self.build_nid(tooltip);
+        nid.uFlags = NIF_ICON | NIF_TIP;
+        // SAFETY: `nid` is fully initialized with the registered tray icon ID and live icon.
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+    }
+
     pub fn update_tooltip(&mut self, tooltip: &str) {
         if !self.installed {
             return;
@@ -239,5 +251,17 @@ mod tests {
         let tip = format_tray_tooltip("Hazır", 2, true);
         assert!(tip.contains("Yüksek: 2"));
         assert!(tip.contains("Oto-gözlem açık"));
+    }
+
+    #[test]
+    fn update_icon_stores_latest_handle_for_future_readd_without_shell_io() {
+        let mut tray = TrayIcon::new(HWND::default(), HICON(std::ptr::null_mut()));
+        let fake_icon = HICON(0x1234usize as *mut std::ffi::c_void);
+        tray.update_icon(fake_icon, "AntiviRUST");
+        assert!(!tray.is_installed());
+        assert_eq!(tray.icon, fake_icon);
+        let nid = tray.build_nid("AntiviRUST");
+        assert_eq!(nid.hIcon, fake_icon);
+        assert_eq!(nid.uFlags, NIF_MESSAGE | NIF_ICON | NIF_TIP);
     }
 }

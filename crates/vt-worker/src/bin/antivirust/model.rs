@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value};
 
+use super::brand::LogoVariant;
+
 pub const MAX_FINDINGS_KEPT: usize = 2_000;
 pub const MAX_RECOVERY_PAIRS_EXPANDED: usize = 128;
 pub const MAX_LOG_ENTRIES: usize = 200;
@@ -178,6 +180,7 @@ pub struct DashboardState {
     pub background_enabled: bool,
     pub is_hidden: bool,
     pub exit_requested: bool,
+    pub logo_variant: LogoVariant,
     pub log: LogBuffer,
 }
 
@@ -197,6 +200,7 @@ impl Default for DashboardState {
             background_enabled: false,
             is_hidden: false,
             exit_requested: false,
+            logo_variant: LogoVariant::default(),
             log: LogBuffer::default(),
         }
     }
