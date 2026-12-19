@@ -1,0 +1,39 @@
+name: Windows CI
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check Rust formatting
+        shell: pwsh
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        shell: pwsh
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        shell: pwsh
+        run: cargo test --workspace --locked
+
+      - name: Build release workspace
+        shell: pwsh
+        run: cargo build --release --workspace --locked
+
+      - name: Run isolated smoke test
+        shell: pwsh
+        run: ./scripts/verify-isolated.ps1
