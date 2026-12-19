@@ -1,25 +1,97 @@
-# AntiviRUST · Faz 1
+# AntiviRUST v0.1.0 — Windows x64 Taşınabilir Gözlem Önizlemesi
 
-Windows x64 için salt okunur süreç gözlemcisi. Yönetici yetkisi gerekmez.
-`dry_run` daima açıktır. Program süreç belleğini okumaz, uygulama durdurmaz,
-firewall kuralı eklemez ve VirusTotal'a veri göndermez. Bir koruma garantisi vermez.
+AntiviRUST v0.1.0, Windows x64 için **taşınabilir**, **imzasız** ve yalnızca **çevrimdışı gözlem
+arayüzü** sunan erken önizleme sürümüdür. Bir antivirüs yerine geçmez ve koruma garantisi vermez.
+Kurulum yapılmaz, özel marka logosu daha sonraki sürümde eklenecektir (geçici olarak standart
+Windows kalkan simgesi kullanılır).
 
-## Derleme ve deneme
+## Hızlı başlangıç (son kullanıcı)
+
+1. **`AntiviRUST-v0.1.0-windows-x64.zip` paketinin bütününü** güvenilir, ayrı bir yerel klasöre
+   çıkarın (örneğin sabit diskte kendinize ait bir araç klasörü). ZIP içinden doğrudan
+   çalıştırmayın; `antivirust.exe` ve `core-guard.exe` aynı klasörde kalmalıdır.
+2. İsteğe bağlı olarak indirdiğiniz ZIP dosyasının SHA-256 özetini aynı sürümdeki
+   `AntiviRUST-v0.1.0-windows-x64.zip.sha256` dosyasıyla doğrulayın.
+3. Paket **imzasız** olduğundan Windows SmartScreen uyarısı gösterebilir; güveniyorsanız yalnızca
+   kaynağını doğruladığınız sürümü açın.
+4. `antivirust.exe` dosyasını **standart kullanıcı** olarak çalıştırın. Uygulama yönetici
+   yetkisiyle başlatılırsa güvenlik gereği kapanır.
+5. **Klasör seçme:** `Klasör Seç...` (`Ctrl+O`) düğmesiyle yerel sabit diskte bulunan bir alt
+   klasör seçin veya yolu doğrudan metin kutusuna yazın. Bazı imzasız kabuk uzantıları süreç
+   imza politikası nedeniyle klasör seçiciyi engelleyebilir; bu durumda yolu metin kutusuna yazın.
+   UNC yolları, `..` gezinmesi, 8.3 kısa adlar, reparse/offline klasörler ve sonda boşluk/nokta
+   içeren bölümler reddedilir.
+6. **Gözlem başlatma:** `Tara` (`F5`) tek seferlik salt okunur gözlem yapar; `Kurtarma Planı`
+   (`Ctrl+R`) salt okunur inceleme planı üretir; `Durdur` (`Esc`) etkin işlemi sonlandırır.
+7. **Sistem tepsisi ve çıkış (isteğe bağlı):** `Tepsiye Gizle` (`Ctrl+H`) veya pencereyi kapatma
+   işlemi (tepsi simgesi eklendiyse) uygulamayı sistem tepsisine küçültür. `Gizliyken arka planda
+   gözlem yap (60 sn)` kutucuğu **varsayılan olarak kapalıdır**; yalnızca siz açarsanız ve pencere
+   gizliyse salt okunur tarama zamanlanır. Uygulamadan tamamen çıkmak için tepsi simgesine sağ
+   tıklayıp **`Çıkış`** seçeneğini kullanın (tepsi simgesi yoksa pencereyi kapatmak çıkış yapar).
+
+## Paket içeriği
+
+- `antivirust.exe`: Türkçe yerel Win32 masaüstü gözlem paneli (argüman almaz, yönetici reddeder).
+- `core-guard.exe`: Panelin yalnızca izin listeli salt okunur kip bayraklarıyla (`--once --watch`,
+  `--recovery-plan --watch`) çağırdığı çevrimdışı çekirdek.
+- `vt-worker.exe`: İleri düzey geliştirici CLI yardımcısı (bayraksız çağrıldığında yalnızca
+  yükseltilmemiş ön kontrol iletisi verir; panel tarafından kullanılmaz).
+- `README.md` ve `LICENSE`.
+
+## Dürüst kapsam ve sınırlamalar
+
+- **Panel yalnızca gözlem yapar:** `antivirust.exe` çevrimdışıdır; her olayda `dry_run = true`
+  denetimi uygular. Panelden dosya silme, taşıma, karantina, süreç dondurma, güvenlik duvarı
+  kuralı ekleme veya VirusTotal yüklemesi yapılmaz.
+- **Varsayılan `dry_run`, ayrıcalıklı bayrak notu:** `dry_run = true` **varsayılandır**; ancak
+  `core-guard.exe` CLI içinde açıkça ayrılmış ayrıcalıklı müdahale (`--live-actions` ve
+  `--confirm-privileged-containment`) ve çevrimdışı kurtarma (`--confirm-offline-recovery`)
+  bayrakları mevcuttur. Bu bayraklar varsayılan olarak kapalıdır ve masaüstü paneli bunları asla
+  çağırmaz.
+- **Otomatik yükleme kapalı:** VirusTotal dosya yükleme (`POST`) bu sürümde kapalıdır.
+- **İzole canlı test bekleyen alanlar:** İmzalı `C:\Program Files\AntiviRUST\` kurulumu ve NTFS
+  ACL betikleri, çift yönlü imzalı named pipe IPC, etkileşimli DPAPI anahtar girişi, canlı VT
+  `GET`/TLS, Windows Toast bildirimleri, canlı `NtSuspendProcess`/`NtResumeProcess`, `INetFwPolicy2`
+  güvenlik duvarı kuralları, gerçek trafik altında TCP/UDP IPv6 tabloları ve gerçek dosya
+  üzerinde karantina/geri yükleme akışları henüz izole ve yetkili bir Windows ortamında uçtan uca
+  doğrulanmamıştır.
+- **Kişisel veri uyarısı:** Gözlem çıktıları dosya yolları içerebilir; günlükleri paylaşmadan
+  önce gözden geçirin.
+
+---
+
+## Geliştirici ve tarihsel notlar
+
+Aşağıdaki bölümler kaynak kodun geliştirme aşamalarını (Faz 1–6) ve tarihsel tasarım notlarını
+belgeler. Son kullanıcı kullanımı için yukarıdaki `AntiviRUST v0.1.0` hızlı başlangıcını izleyin.
+
+### Faz 1 (tarihsel gözlem özeti ve geliştirici derlemesi)
+
+Faz 1, Windows x64 için salt okunur süreç gözlemcisi olarak tasarlanmıştır. Bu ilk fazda yönetici
+yetkisi gerekmezdi ve `dry_run` her zaman açıktı; sonraki fazlarda eklenen ayrıcalıklı müdahale
+ve çevrimdışı kurtarma bayrakları varsayılan olarak kapalı tutulur (masaüstü paneli yalnızca salt
+okunur kipleri çağırır). Program süreç belleğini okumaz ve bir koruma garantisi vermez.
+
+#### Derleme ve deneme (geliştirici)
 
 Windows x64, kararlı Rust MSVC araç zinciri, MSVC C++ Build Tools ve Windows SDK gerekir.
-Standart kullanıcı PowerShell oturumunda aşağıdaki komutları çalıştırın.
+Standart kullanıcı PowerShell oturumunda depo kök dizininde aşağıdaki komutları çalıştırın.
 
 ```powershell
-Set-Location E:\antivirust
+Set-Location <depo-dizini>
 cargo fmt --all -- --check
 cargo check --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --workspace --locked
-.\target\debug\vt-worker.exe
 .\target\debug\core-guard.exe --inspect "$env:SystemRoot\System32\find.exe"
-.\target\debug\core-guard.exe --once --watch E:\antivirust
+.\target\debug\core-guard.exe --once --watch <ornek-yerel-klasor>
 ```
+
+`vt-worker.exe` bayraksız çalıştırıldığında yalnızca yükseltilmemiş belirteç ön kontrolü metnini
+yazar (`--run`, `--setup-key`, `--inspect-quota` veya `--check-upload-gate` kipleri olmadan IPC,
+DPAPI ya da kota işlemi başlatmaz). Ayrıntılı `vt-worker` kipleri aşağıdaki Faz 2 CLI bölümünde
+belgelenmiştir.
 
 Bağımlılıklar önbellekteyse Cargo komutlarına `--offline` eklenebilir.
 Sürekli izlemek için son komuttaki `--once` seçeneğini kaldırın. Ctrl+C ile çıkın.

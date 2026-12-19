@@ -3,6 +3,8 @@ name: Windows CI
 on:
   push:
     branches: ["**"]
+    tags:
+      - "v0.1.0"
   workflow_dispatch:
 
 permissions:
@@ -11,6 +13,8 @@ permissions:
 jobs:
   verify-windows:
     runs-on: windows-latest
+    permissions:
+      contents: read
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -242,3 +246,205 @@ jobs:
       - name: Run isolated smoke test
         shell: pwsh
         run: ./scripts/verify-isolated.ps1
+
+      - name: Package Windows x64 release bundle
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $repoRoot = (Get-Location).Path
+          $cargo = (Get-Command cargo.exe -CommandType Application -ErrorAction Stop).Source
+          $metadata = & $cargo metadata --format-version 1 --no-deps --locked --offline
+          if ($LASTEXITCODE -ne 0) {
+              throw 'cargo metadata failed.'
+          }
+          $targetDir = (ConvertFrom-Json -InputObject ($metadata -join "`n")).target_directory
+          $releaseDir = Join-Path $targetDir 'release'
+
+          $bundleEntries = @(
+              @{ Name = 'antivirust.exe'; Source = (Join-Path $releaseDir 'antivirust.exe') },
+              @{ Name = 'core-guard.exe'; Source = (Join-Path $releaseDir 'core-guard.exe') },
+              @{ Name = 'vt-worker.exe';  Source = (Join-Path $releaseDir 'vt-worker.exe')  },
+              @{ Name = 'README.md';      Source = (Join-Path $repoRoot 'README.md')        },
+              @{ Name = 'LICENSE';        Source = (Join-Path $repoRoot 'LICENSE')          }
+          )
+
+          foreach ($item in $bundleEntries) {
+              if (!(Test-Path -LiteralPath $item.Source -PathType Leaf)) {
+                  throw ('Required release file missing: ' + $item.Name)
+              }
+              $attrs = [System.IO.File]::GetAttributes($item.Source)
+              if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                  throw ('Required release file must not be a reparse point: ' + $item.Name)
+              }
+              $info = Get-Item -LiteralPath $item.Source -Force
+              if ($info.Length -le 0) {
+                  throw ('Required release file is empty: ' + $item.Name)
+              }
+          }
+
+          $distDir = Join-Path $repoRoot 'dist'
+          if (Test-Path -LiteralPath $distDir) {
+              throw 'dist directory already exists.'
+          }
+          [void](New-Item -ItemType Directory -Path $distDir -ErrorAction Stop)
+
+          $zipName = 'AntiviRUST-v0.1.0-windows-x64.zip'
+          $zipPath = Join-Path $distDir $zipName
+          $shaPath = Join-Path $distDir ($zipName + '.sha256')
+          $notesPath = Join-Path $distDir 'release-notes.md'
+
+          $archive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+          try {
+              foreach ($item in $bundleEntries) {
+                  [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                      $archive,
+                      $item.Source,
+                      $item.Name,
+                      [System.IO.Compression.CompressionLevel]::Optimal
+                  )
+              }
+          } finally {
+              $archive.Dispose()
+          }
+
+          $reader = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+              $actualEntries = New-Object System.Collections.Generic.List[string]
+              foreach ($entry in $reader.Entries) {
+                  if ($entry.Length -le 0) {
+                      throw ('ZIP entry is empty: ' + $entry.FullName)
+                  }
+                  $actualEntries.Add($entry.FullName)
+              }
+              $actualEntries.Sort([System.StringComparer]::Ordinal)
+              $expectedEntries = [string[]]@('LICENSE', 'README.md', 'antivirust.exe', 'core-guard.exe', 'vt-worker.exe')
+              if ($actualEntries.Count -ne $expectedEntries.Length) {
+                  throw ('Unexpected ZIP entry count: ' + $actualEntries.Count)
+              }
+              for ($i = 0; $i -lt $expectedEntries.Length; $i++) {
+                  if (-not $actualEntries[$i].Equals($expectedEntries[$i], [System.StringComparison]::Ordinal)) {
+                      throw ('Unexpected ZIP entry: ' + $actualEntries[$i])
+                  }
+              }
+          } finally {
+              $reader.Dispose()
+          }
+
+          $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($zipHash -notmatch '\A[0-9a-f]{64}\z') {
+              throw 'Computed ZIP SHA-256 hash has unexpected format.'
+          }
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText($shaPath, "$zipHash  $zipName`n", $utf8NoBom)
+
+          $notes = @'
+          # AntiviRUST v0.1.0 — Windows x64 Taşınabilir Gözlem Önizlemesi
+
+          Bu sürüm **imzasız** bir erken önizlemedir (Windows SmartScreen uyarı gösterebilir).
+          Antivirüs yerine geçmez ve koruma garantisi vermez.
+
+          ## Kullanım
+
+          1. `AntiviRUST-v0.1.0-windows-x64.zip` dosyasını SHA-256 özeti için `AntiviRUST-v0.1.0-windows-x64.zip.sha256` dosyasıyla doğrulayın.
+          2. ZIP arşivinin **tamamını** güvenilir bir yerel klasöre çıkarın; ZIP içinden doğrudan çalıştırmayın.
+          3. `antivirust.exe` dosyasını **standart kullanıcı** olarak açın (yönetici yetkisiyle çalıştırmayın; yükseltilmiş belirteç reddedilir).
+          4. Yerel sabit disk üzerinde bir alt klasör seçin ve salt okunur gözlem için `Tara` (`F5`) veya `Kurtarma Planı` (`Ctrl+R`) düğmesini kullanın.
+          5. İsteğe bağlı sistem tepsisi: `Tepsiye Gizle` (`Ctrl+H`) veya pencereyi kapatma işlemi simgeyi tepsiye küçültür. Arka plan gözlemi (60 sn) varsayılan olarak kapalıdır. Tam çıkış için tepsi menüsündeki `Çıkış` öğesini kullanın.
+
+          ## Kapsam ve sınırlamalar
+
+          - Varsayılan çalışma kipi `dry_run = true` olarak kalır.
+          - Masaüstü paneli yalnızca izin listeli salt okunur kiplerle çalışır; panelden dosya silme, karantina, dondurma, güvenlik duvarı değişikliği, ağ bağlantısı veya VirusTotal yüklemesi yapılmaz.
+          - Otomatik dosya yükleme (`POST`) kapalıdır.
+          - `core-guard.exe` içindeki ayrıcalıklı müdahale ve çevrimdışı kurtarma bayrakları varsayılan olarak kapalıdır; panel bu bayrakları çağırmaz.
+          - İkili dosyalar imzasızdır; imzalı `C:\Program Files\AntiviRUST\` kurulumu/ACL, çift yönlü imzalı IPC, etkileşimli DPAPI anahtar girişi, canlı VT GET/TLS, Toast bildirimleri, canlı `NtSuspendProcess`, `INetFwPolicy2`, gerçek trafik TCP/UDP IPv6 ve canlı kurtarma akışları izole Windows ortamında ayrıca doğrulanmamıştır.
+          - Özel marka logosu ileriki sürümde eklenecektir (geçici olarak standart Windows kalkan simgesi kullanılır).
+
+          ## Paket içeriği
+
+          - `antivirust.exe`
+          - `core-guard.exe`
+          - `vt-worker.exe` (ileri düzey CLI ön kontrol yardımcısı; panel kullanmaz)
+          - `README.md`
+          - `LICENSE`
+          '@
+          [System.IO.File]::WriteAllText($notesPath, ($notes.Replace("`r`n", "`n") + "`n"), $utf8NoBom)
+
+          $distItems = @(Get-ChildItem -LiteralPath $distDir -Force)
+          $distNames = New-Object System.Collections.Generic.List[string]
+          foreach ($entry in $distItems) {
+              if ($entry.PSIsContainer -or (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                  throw ('Unexpected directory or reparse point in dist: ' + $entry.Name)
+              }
+              $distNames.Add($entry.Name)
+          }
+          $distNames.Sort([System.StringComparer]::Ordinal)
+          $expectedDist = [string[]]@(
+              'AntiviRUST-v0.1.0-windows-x64.zip',
+              'AntiviRUST-v0.1.0-windows-x64.zip.sha256',
+              'release-notes.md'
+          )
+          if ($distNames.Count -ne $expectedDist.Length) {
+              throw ('Unexpected dist file count: ' + $distNames.Count)
+          }
+          for ($i = 0; $i -lt $expectedDist.Length; $i++) {
+              if (-not $distNames[$i].Equals($expectedDist[$i], [System.StringComparison]::Ordinal)) {
+                  throw ('Unexpected dist file: ' + $distNames[$i])
+              }
+          }
+          Write-Output 'Windows x64 release bundle packaged and verified.'
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: AntiviRUST-v0.1.0-windows-x64
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: verify-windows
+    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.1.0' && github.repository == 'swsseren/AntiviRUST'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - name: Download release bundle artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: AntiviRUST-v0.1.0-windows-x64
+          path: dist
+
+      - name: Verify release bundle SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual_files="$(find dist -mindepth 1 | LC_ALL=C sort)"
+          expected_files=$'dist/AntiviRUST-v0.1.0-windows-x64.zip\ndist/AntiviRUST-v0.1.0-windows-x64.zip.sha256\ndist/release-notes.md'
+          test "$actual_files" = "$expected_files"
+          test -f dist/AntiviRUST-v0.1.0-windows-x64.zip && test ! -L dist/AntiviRUST-v0.1.0-windows-x64.zip
+          test -f dist/AntiviRUST-v0.1.0-windows-x64.zip.sha256 && test ! -L dist/AntiviRUST-v0.1.0-windows-x64.zip.sha256
+          test -f dist/release-notes.md && test ! -L dist/release-notes.md
+          test "$(wc -l < dist/AntiviRUST-v0.1.0-windows-x64.zip.sha256)" -eq 1
+          grep -Eq '^[0-9a-f]{64}  AntiviRUST-v0.1.0-windows-x64\.zip$' dist/AntiviRUST-v0.1.0-windows-x64.zip.sha256
+          (cd dist && sha256sum -c AntiviRUST-v0.1.0-windows-x64.zip.sha256)
+
+      - name: Publish GitHub Release v0.1.0
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create v0.1.0 \
+            --repo swsseren/AntiviRUST \
+            --verify-tag \
+            --title "AntiviRUST v0.1.0 — Windows x64 Taşınabilir Gözlem Önizlemesi" \
+            --notes-file dist/release-notes.md \
+            dist/AntiviRUST-v0.1.0-windows-x64.zip \
+            dist/AntiviRUST-v0.1.0-windows-x64.zip.sha256

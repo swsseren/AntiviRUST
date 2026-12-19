@@ -312,24 +312,22 @@ fn lookup_privilege_name(luid: &LUID) -> Result<String> {
 }
 
 pub fn validate_local_path_syntax(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    ensure!(!trimmed.is_empty(), "klasör yolu boş olamaz");
+    ensure!(!raw.is_empty(), "klasör yolu boş olamaz");
     ensure!(
-        !trimmed
-            .chars()
+        !raw.chars()
             .any(|c| c.is_control() || is_bidi_or_zero_width(c)),
         "yol kontrol veya gizli yön karakteri içeremez"
     );
     ensure!(
-        !trimmed.starts_with(r"\\") && !trimmed.contains('/'),
+        !raw.starts_with(r"\\") && !raw.contains('/'),
         "UNC veya ileri eğik çizgi içeren yollar reddedilir"
     );
-    let bytes = trimmed.as_bytes();
+    let bytes = raw.as_bytes();
     ensure!(
         bytes.len() >= 4 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\',
         "yerel mutlak alt klasör yolu gerekli (ör. D:\\Klasor)"
     );
-    let no_trail = trimmed.strip_suffix('\\').unwrap_or(trimmed);
+    let no_trail = raw.strip_suffix('\\').unwrap_or(raw);
     ensure!(
         no_trail.len() >= 4,
         "sürücü kökü doğrudan taranamaz; bir alt klasör seçin"
@@ -939,6 +937,40 @@ mod tests {
         }
         assert!(validate_local_path_syntax(r"C:\Kullanıcılar\Belgeler").is_ok());
         assert!(validate_local_path_syntax(r"D:\lab\ornek\").is_ok());
+    }
+
+    #[test]
+    fn path_validation_does_not_trim_whitespace_and_preserves_valid_turkish_paths() -> Result<()> {
+        for bad in [
+            " C:\\lab\\watch",
+            "\tC:\\lab\\watch",
+            "C:\\lab\\watch\t",
+            "C:\\lab\\watch\n",
+            "C:\\lab\\watch\r\n",
+            r"C:\lab\watch\ ",
+            r"C:\lab\trail \sub",
+            r"C:\lab\watch\\",
+            r"C:\lab\trail. ",
+            r"C:\lab\trail .",
+        ] {
+            assert!(
+                validate_local_path_syntax(bad).is_err(),
+                "expected rejection without trimming for: {bad:?}"
+            );
+        }
+        assert_eq!(
+            validate_local_path_syntax(r"C:\Kullanıcılar\Belgeler")?,
+            r"C:\Kullanıcılar\Belgeler"
+        );
+        assert_eq!(
+            validate_local_path_syntax(r"D:\lab\ornek\")?,
+            r"D:\lab\ornek"
+        );
+        assert_eq!(
+            validate_local_path_syntax(r"D:\Kullanıcılar\Örnek Klasör\")?,
+            r"D:\Kullanıcılar\Örnek Klasör"
+        );
+        Ok(())
     }
 
     #[test]
