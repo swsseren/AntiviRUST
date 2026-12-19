@@ -275,6 +275,34 @@ function Assert-FixturesUnchanged($Before, $After, [int]$ExpectedCount) {
     }
 }
 
+function Get-PeHeaderInfo([string]$ExePath) {
+    $fs = [System.IO.File]::Open($ExePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        $br = New-Object System.IO.BinaryReader($fs)
+        if ($fs.Length -lt 256) { throw 'PE binary too small.' }
+        $mz = $br.ReadUInt16()
+        if ($mz -ne 0x5A4D) { throw 'Missing MZ header.' }
+        [void]$fs.Seek(0x3C, [System.IO.SeekOrigin]::Begin)
+        $peOffset = [int64]$br.ReadUInt32()
+        if ($peOffset -lt 64 -or ($peOffset + 96) -gt $fs.Length) { throw 'Invalid PE offset.' }
+        [void]$fs.Seek($peOffset, [System.IO.SeekOrigin]::Begin)
+        $peSig = $br.ReadUInt32()
+        if ($peSig -ne 0x00004550) { throw 'Missing PE signature.' }
+        $machine = $br.ReadUInt16()
+        [void]$fs.Seek($peOffset + 24, [System.IO.SeekOrigin]::Begin)
+        $optMagic = $br.ReadUInt16()
+        if ($optMagic -ne 0x020B) { throw 'Expected PE32+ (x64) optional header.' }
+        [void]$fs.Seek($peOffset + 24 + 68, [System.IO.SeekOrigin]::Begin)
+        $subsystem = $br.ReadUInt16()
+        return [pscustomobject]@{
+            Machine   = $machine
+            Subsystem = $subsystem
+        }
+    } finally {
+        $fs.Dispose()
+    }
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 $cargo = (Get-Command cargo.exe -CommandType Application -ErrorAction Stop).Source
 $tempDir = $null
@@ -445,6 +473,81 @@ try {
     $afterPlanSnap = Get-FixtureSnapshot $tempDir
     Assert-FixturesUnchanged $beforeSnap $afterPlanSnap $fixtures.Count
     Write-Output 'Recovery plan smoke check passed.'
+
+    # 4. Phase 6 desktop GUI binary checks (PE subsystem, elevation gate, cfg(test) headless GUI smoke).
+    $gui = Join-Path $targetDir 'release\antivirust.exe'
+    if (!(Test-Path -LiteralPath $gui -PathType Leaf)) {
+        throw 'Release antivirust GUI binary not found.'
+    }
+    $guardPe = Get-PeHeaderInfo $guard
+    $guiPe = Get-PeHeaderInfo $gui
+    if ($guardPe.Machine -ne 0x8664 -or $guiPe.Machine -ne 0x8664) {
+        throw 'Expected x64 PE binaries.'
+    }
+    if ($guiPe.Subsystem -ne 2) {
+        throw 'Expected antivirust.exe to use Windows GUI subsystem (2).'
+    }
+    Write-Output 'Desktop GUI PE header check passed (x64 GUI subsystem).'
+
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    $isElevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($isElevated) {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $gui
+        $psi.WorkingDirectory = (Split-Path -Parent $gui)
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardError = $true
+        $psi.RedirectStandardOutput = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        if ($null -eq $proc) { throw 'Failed to start release antivirust.exe for elevation check.' }
+        try {
+            if (!$proc.WaitForExit(5000)) {
+                $proc.Kill()
+                throw 'Elevated release antivirust.exe did not exit within timeout.'
+            }
+            if ($proc.ExitCode -eq 0) {
+                throw 'Release antivirust.exe must reject elevated CI tokens.'
+            }
+        } finally {
+            $proc.Dispose()
+        }
+        Write-Output 'Release GUI elevation rejection verified (elevated CI runner).'
+    } else {
+        Write-Output 'CI runner is non-elevated; release elevation refusal skipped.'
+    }
+
+    $smokePsi = New-Object System.Diagnostics.ProcessStartInfo
+    $smokePsi.FileName = $cargo
+    $smokePsi.Arguments = 'test --package vt-worker --bin antivirust --locked -- ui::tests::ci_headless_gui_smoke --exact --nocapture'
+    $smokePsi.WorkingDirectory = $root
+    $smokePsi.UseShellExecute = $false
+    $smokePsi.CreateNoWindow = $true
+    $smokePsi.RedirectStandardOutput = $true
+    $smokePsi.RedirectStandardError = $true
+    $smokeProc = [System.Diagnostics.Process]::Start($smokePsi)
+    if ($null -eq $smokeProc) { throw 'Failed to launch headless GUI smoke harness.' }
+    try {
+        $stdOutTask = $smokeProc.StandardOutput.ReadToEndAsync()
+        $stdErrTask = $smokeProc.StandardError.ReadToEndAsync()
+        if (!$smokeProc.WaitForExit(90000)) {
+            $smokeProc.Kill()
+            throw 'Headless GUI smoke test timed out after 90s.'
+        }
+        [void]$stdOutTask.Wait(5000)
+        [void]$stdErrTask.Wait(5000)
+        if ($smokeProc.ExitCode -ne 0) {
+            throw ('Headless GUI smoke test failed with exit code ' + $smokeProc.ExitCode)
+        }
+        if ($stdOutTask.Status -ne [System.Threading.Tasks.TaskStatus]::RanToCompletion -or
+            $stdOutTask.Result -notmatch '1 passed') {
+            throw 'Headless GUI smoke test did not execute expected test.'
+        }
+    } finally {
+        $smokeProc.Dispose()
+    }
+    Write-Output 'Headless GUI smoke check passed (cfg(test) harness; no elevation bypass).'
     Write-Output 'Isolated CI smoke test passed.'
 } finally {
     if (![string]::IsNullOrEmpty($tempDir) -and (Test-Path -LiteralPath $tempDir -PathType Container)) {

@@ -411,9 +411,9 @@ dosya doğrulandıktan sonra yapılır).
 ### CI iş akışı ve sınırlamalar
 
 - `.github/workflows/windows.yml`: `push` ve `workflow_dispatch` üzerinde, salt okunur izinlerle
-  (`contents: read`), `windows-latest` geçici çalıştırıcıda `actions/checkout@v4`
-  (`persist-credentials: false`; ağ erişimi olmadan sabit commit SHA doğrulanamadığından `v4`
-  etiketi kullanıldı) ile gizli bilgi/önbellek/üçüncü taraf aksiyon olmadan biçim, Clippy, test,
+  (`contents: read`), `windows-latest` geçici çalıştırıcıda
+  `actions/checkout@11d5960a326750d5838078e36cf38b85af677262` (`v4`, `persist-credentials: false`)
+  sabitlemesi ile gizli bilgi/önbellek/üçüncü taraf aksiyon olmadan biçim, Clippy, test,
   release derlemesi ve duman testini çalıştırır.
 - `scripts/verify-isolated.ps1`: Yalnızca tek kullanımlık CI Windows çalıştırıcısında çalışır;
   `target\release\core-guard.exe` ile imzalı `System32\find.exe` özetini `Get-FileHash` ile,
@@ -425,3 +425,67 @@ dosya doğrulandıktan sonra yapılır).
   çalışabileceğinden `vt-worker` yükseltme reddi gevşetilmemiş, kurtarma mantığı `MockRecoveryBackend`
   ve zararsız sentetik fikstürlerle sınanmıştır. Gerçek iyileştirme, canlı `NtSuspendProcess`,
   `INetFwPolicy2`, imzalama ve kurulum bu fazda yapılmamıştır.
+
+## Faz 6 · Türkçe Windows masaüstü paneli ve sistem tepsisi
+
+Faz 6'da `vt-worker` paketi içine yeni bir yerel Win32 masaüstü uygulaması ikilisi
+(`crates/vt-worker/src/bin/antivirust.rs`, çıkış dosyası `antivirust.exe`) eklenmiştir.
+Mevcut `vt-worker` CLI hedefi `default-run = "vt-worker"` ile korunmuş; 3 crate çalışma alanı,
+Rust 2024, `windows = "0.62.2"` sürümü ve `Cargo.lock` değiştirilmemiştir.
+
+### Sürüm hızlı başlangıç (standart kullanıcı)
+
+- Release derlemesi sonrasında `antivirust.exe` ve `core-guard.exe` aynı klasörde bulunmalıdır
+  (planlanan korumalı kurulum yolu: `C:\Program Files\AntiviRUST\`).
+- `antivirust.exe` **yönetici yetkisiyle çalışmaz**: başlangıçta `shared::check_standard_worker_token`
+  ile yükseltme, Medium üstü bütünlük düzeyi ve tehlikeli/beklenmeyen etkin ayrıcalıkları reddeder.
+- `antivirust.exe` hiçbir komut satırı argümanı kabul etmez ve `windows` alt sistemini kullanır
+  (konsol penceresi açılmaz).
+- Arayüzde yerel sabit disk üzerinde bulunan bir alt klasör seçin (`Klasör Seç...` veya metin
+  kutusu) ve `Tara` (`F5`) ya da `Kurtarma Planı` (`Ctrl+R`) düğmesini kullanın.
+- `Durdur` (`Esc`) etkin taramayı ve Job Object kapsamındaki `core-guard.exe` alt sürecini
+  sonlandırır. `Tepsiye Gizle` (`Ctrl+H`) pencereyi sistem tepsisine gizler; tam çıkış için tepsi
+  menüsündeki `Çıkış` öğesini kullanın.
+
+### Kullanılan kardeş çekirdek bayrakları (yalnız izin listeli)
+
+`antivirust.exe` kabuk veya `PATH` araması yapmaz, kullanıcıdan çalıştırılabilir dosya ya da
+argüman almaz ve yalnızca aynı klasördeki doğrulanmış kardeş `core-guard.exe` ikilisini şu iki
+salt okunur kip ile başlatır:
+
+- `--once --watch <DİZİN>`: tek seferlik çevrimdışı gözlem (süreç, dosya çifti, kalıcılık,
+  ağ tablosu ve erişilebiliyorsa Sysmon 11–14 olayları).
+- `--recovery-plan --watch <DİZİN>`: salt okunur kurtarma inceleme planı.
+
+Çıktı boru üzerinden sınırlandırılarak okunur (maks. 8 MiB toplam stdout, 64 KiB satır,
+2.000 olay, 16 KiB stderr, 90 sn zaman aşımı). Her olayda `dry_run = true` alanı denetlenir.
+
+### Güvenlik sınırları ve sınırlamalar
+
+- **Güven sınırı:** İmzalı kurulum (`C:\Program Files\AntiviRUST\`) ve sertifika/hash sabitlemeli
+  dağıtım henüz tamamlanmamıştır. Geliştirme/release klasöründen çalıştırıldığında uygulama kardeş
+  `core-guard.exe` yolunu reparse/offline/sabit disk/nihai yol açısından denetler, başlatma
+  sırasında `FILE_SHARE_READ` kilidi tutar ve ilk okunan SHA-256 özetini oturum boyunca sabitler;
+  ancak bu kontrol imzalı yükleyicinin yerini tutmaz. Bu durum panel başlığında açıkça gösterilir.
+- **Yalnız gözlem:** Uygulama çevrimdışıdır, VirusTotal veya başka bir ağ hizmetine bağlanmaz,
+  dosya silmez/taşımaz/karantinaya almaz ve otomatik kurtarma/müdahale yürütmez. Koruma garantisi
+  vermez; özel marka logosu yerine standart Windows kalkan simgesi (`IDI_SHIELD`) kullanılır.
+- **Sistem tepsisi ve arka plan gözlemi:** `Shell_NotifyIconW` ile gerçek tepsi simgesi oluşturulur
+  ve Explorer yeniden başlattığında (`TaskbarCreated`) geri yüklenir. `Gizliyken arka planda gözlem
+  yap (60 sn)` kutucuğu varsayılan olarak **kapalıdır**; yalnızca kullanıcı açıkça etkinleştirip
+  pencereyi gizlediğinde çakışmayan tek seferlik salt okunur tarama zamanlanır. İşlem günlüğü
+  sınırlıdır (en fazla 200 satır / 64 KiB).
+- **Dosya yolu ve metin güvenliği:** Seçilen klasörler yerel sabit disk, traversal/ADS/8.3/reparse/
+  offline ve ayrılmış aygıt adı denetiminden geçer. Arayüzde gösterilen tüm adlar, yollar ve
+  hatalar kontrol, sıfır genişlik ve BiDi yön değiştirme karakterlerine karşı kaçışlanır.
+- **Kabuk uzantıları notu:** `ProcessSignaturePolicy` etkin olduğundan bazı imzasız üçüncü taraf
+  kabuk uzantıları klasör seçici diyaloğunu (`IFileOpenDialog`) engelleyebilir; bu durumda hata
+  kaydedilir ve yol doğrudan metin kutusundan girilebilir.
+- **CI yükseltme ayrımı ve doğrulama:** GitHub Windows çalıştırıcıları yükseltilmiş çalışabilir.
+  Sürüm `antivirust.exe` ikilisinin yükseltme reddi gevşetilmemiştir; `scripts/verify-isolated.ps1`
+  yükseltilmiş koşucuda sürüm ikilisinin sıfır dışı çıkışla reddedildiğini ve x64 GUI PE alt
+  sistemini denetler. Gerçek pencere oluşturma, boyutlandırma, bellek içi çizim kontrolü ve zaman
+  aşımlı kapanış testi yalnızca `#[cfg(test)]` altındaki `ui::tests::ci_headless_gui_smoke` ile
+  izole CI ortamında çalışır (ekran görüntüsü diske yazılmaz veya yüklenmez). Faz 6 kodu bu yerel
+  oturumda derlenmemiş ve test edilmemiştir; doğrulama ekip çalıştırıcısı ve CI üzerinden
+  beklemektedir.
