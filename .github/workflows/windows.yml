@@ -14,9 +14,214 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+
+      - name: Prepare long ASCII temp directory
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {
+              throw 'RUNNER_TEMP is not set.'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:GITHUB_ENV) -or !(Test-Path -LiteralPath $env:GITHUB_ENV -PathType Leaf)) {
+              throw 'GITHUB_ENV is not available.'
+          }
+
+          if (-not ('AntiviRustCi.NativePath' -as [type])) {
+              Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+
+          namespace AntiviRustCi
+          {
+              public static class NativePath
+              {
+                  private const uint FILE_READ_ATTRIBUTES = 0x0080;
+                  private const uint FILE_SHARE_ALL = 0x00000007;
+                  private const uint OPEN_EXISTING = 3;
+                  private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+                  private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+                  private const uint FILE_NAME_NORMALIZED = 0x0;
+                  private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+                  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+                  private static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+                  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+                  private static extern IntPtr CreateFileW(
+                      string lpFileName,
+                      uint dwDesiredAccess,
+                      uint dwShareMode,
+                      IntPtr lpSecurityAttributes,
+                      uint dwCreationDisposition,
+                      uint dwFlagsAndAttributes,
+                      IntPtr hTemplateFile);
+
+                  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+                  private static extern uint GetFinalPathNameByHandleW(
+                      IntPtr hFile,
+                      StringBuilder lpszFilePath,
+                      uint cchFilePath,
+                      uint dwFlags);
+
+                  [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+                  [return: MarshalAs(UnmanagedType.Bool)]
+                  private static extern bool CloseHandle(IntPtr hObject);
+
+                  public static string GetLongPath(string path)
+                  {
+                      StringBuilder buf = new StringBuilder(512);
+                      uint len = GetLongPathNameW(path, buf, (uint)buf.Capacity);
+                      if (len == 0)
+                      {
+                          throw new InvalidOperationException("GetLongPathNameW failed with Win32 error " + Marshal.GetLastWin32Error());
+                      }
+                      if (len >= (uint)buf.Capacity)
+                      {
+                          if (len > 32768)
+                          {
+                              throw new InvalidOperationException("Long path exceeds supported length.");
+                          }
+                          buf = new StringBuilder((int)len + 1);
+                          len = GetLongPathNameW(path, buf, (uint)buf.Capacity);
+                          if (len == 0 || len >= (uint)buf.Capacity)
+                          {
+                              throw new InvalidOperationException("GetLongPathNameW failed on resize with Win32 error " + Marshal.GetLastWin32Error());
+                          }
+                      }
+                      return buf.ToString(0, (int)len);
+                  }
+
+                  public static string GetFinalPath(string path)
+                  {
+                      IntPtr handle = CreateFileW(
+                          path,
+                          FILE_READ_ATTRIBUTES,
+                          FILE_SHARE_ALL,
+                          IntPtr.Zero,
+                          OPEN_EXISTING,
+                          FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                          IntPtr.Zero);
+                      if (handle == IntPtr.Zero || handle == INVALID_HANDLE_VALUE)
+                      {
+                          throw new InvalidOperationException("CreateFileW failed with Win32 error " + Marshal.GetLastWin32Error());
+                      }
+                      try
+                      {
+                          StringBuilder buf = new StringBuilder(512);
+                          uint len = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Capacity, FILE_NAME_NORMALIZED);
+                          if (len == 0)
+                          {
+                              throw new InvalidOperationException("GetFinalPathNameByHandleW failed with Win32 error " + Marshal.GetLastWin32Error());
+                          }
+                          if (len >= (uint)buf.Capacity)
+                          {
+                              if (len > 32768)
+                              {
+                                  throw new InvalidOperationException("Final path exceeds supported length.");
+                              }
+                              buf = new StringBuilder((int)len + 1);
+                              len = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Capacity, FILE_NAME_NORMALIZED);
+                              if (len == 0 || len >= (uint)buf.Capacity)
+                              {
+                                  throw new InvalidOperationException("GetFinalPathNameByHandleW failed on resize with Win32 error " + Marshal.GetLastWin32Error());
+                              }
+                          }
+                          return buf.ToString(0, (int)len);
+                      }
+                      finally
+                      {
+                          CloseHandle(handle);
+                      }
+                  }
+              }
+          }
+          '@
+          }
+
+          function Assert-LocalPathSyntax([string]$Path, [bool]$ForbidTilde) {
+              if ([string]::IsNullOrWhiteSpace($Path) -or $Path.Contains([char]0)) {
+                  throw 'Temporary directory path is empty or contains NUL.'
+              }
+              if ($Path -notmatch '\A[A-Za-z]:\\.+\z') {
+                  throw 'Temporary directory must be an absolute drive-letter path.'
+              }
+              if ($Path.Substring(2).Contains(':')) {
+                  throw 'Temporary directory must not contain alternate stream colons.'
+              }
+              if ($Path -notmatch '\A[\x20-\x7E]+\z') {
+                  throw 'Temporary directory must contain only printable ASCII characters.'
+              }
+              if ($ForbidTilde -and $Path.Contains('~')) {
+                  throw 'Temporary directory must not contain a tilde or 8.3 alias.'
+              }
+              foreach ($seg in $Path.Substring(3).Split([char[]]@('\'))) {
+                  if ([string]::IsNullOrEmpty($seg) -or $seg -eq '.' -or $seg -eq '..') {
+                      throw 'Temporary directory contains an empty or traversal segment.'
+                  }
+              }
+          }
+
+          function Resolve-ValidatedLocalTempDir([string]$Candidate) {
+              if ([string]::IsNullOrWhiteSpace($Candidate)) {
+                  throw 'Temporary directory candidate is empty.'
+              }
+              $normalized = $Candidate.Replace('/', '\').TrimEnd('\')
+              Assert-LocalPathSyntax $normalized $false
+              if (!(Test-Path -LiteralPath $normalized -PathType Container)) {
+                  throw 'Temporary directory does not exist.'
+              }
+
+              $longPath = [AntiviRustCi.NativePath]::GetLongPath($normalized).TrimEnd('\')
+              Assert-LocalPathSyntax $longPath $true
+              $driveRoot = $longPath.Substring(0, 3)
+              if ([System.IO.DriveInfo]::new($driveRoot).DriveType -ne [System.IO.DriveType]::Fixed) {
+                  throw 'Temporary directory must reside on a fixed local drive.'
+              }
+
+              $disallowedAttrs = [int64]0x00441400
+              $part = $driveRoot
+              foreach ($seg in $longPath.Substring(3).Split([char[]]@('\'))) {
+                  $part = Join-Path $part $seg
+                  $attrs = [int64][System.IO.File]::GetAttributes($part)
+                  if (($attrs -band $disallowedAttrs) -ne 0) {
+                      throw 'Temporary directory path contains a reparse or offline segment.'
+                  }
+              }
+
+              $rawFinal = [AntiviRustCi.NativePath]::GetFinalPath($longPath)
+              if (!$rawFinal.StartsWith('\\?\', [StringComparison]::Ordinal) -or
+                  $rawFinal.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+                  throw 'Temporary directory resolved to a non-local path.'
+              }
+              $finalPath = $rawFinal.Substring(4).TrimEnd('\')
+              Assert-LocalPathSyntax $finalPath $true
+              if (!$finalPath.Equals($longPath, [StringComparison]::OrdinalIgnoreCase)) {
+                  throw 'Temporary directory resolved through an alias or reparse point.'
+              }
+              return $finalPath
+          }
+
+          $baseTemp = Resolve-ValidatedLocalTempDir $env:RUNNER_TEMP
+          $ciTemp = Join-Path $baseTemp ('avrust-ci-' + [guid]::NewGuid().ToString('N'))
+          if (Test-Path -LiteralPath $ciTemp) {
+              throw 'Dedicated CI temp directory already exists.'
+          }
+          [void](New-Item -ItemType Directory -Path $ciTemp -ErrorAction Stop)
+          $resolvedCiTemp = Resolve-ValidatedLocalTempDir $ciTemp
+          if (!$resolvedCiTemp.Equals($ciTemp, [StringComparison]::Ordinal)) {
+              throw 'Dedicated CI temp directory canonical path mismatch.'
+          }
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $envLines = "TEMP=$resolvedCiTemp`nTMP=$resolvedCiTemp`n"
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, $envLines, $utf8NoBom)
+          Write-Output "Configured TEMP and TMP: $resolvedCiTemp"
 
       - name: Check Rust formatting
         shell: pwsh

@@ -26,6 +26,185 @@ function Normalize-Dir([string]$Path) {
     return $Path.TrimEnd('\', '/').ToLowerInvariant()
 }
 
+function Initialize-NativePathHelper {
+    if (-not ('AntiviRustCi.NativePath' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace AntiviRustCi
+{
+    public static class NativePath
+    {
+        private const uint FILE_READ_ATTRIBUTES = 0x0080;
+        private const uint FILE_SHARE_ALL = 0x00000007;
+        private const uint OPEN_EXISTING = 3;
+        private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+        private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+        private const uint FILE_NAME_NORMALIZED = 0x0;
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern IntPtr CreateFileW(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandleW(
+            IntPtr hFile,
+            StringBuilder lpszFilePath,
+            uint cchFilePath,
+            uint dwFlags);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        public static string GetLongPath(string path)
+        {
+            StringBuilder buf = new StringBuilder(512);
+            uint len = GetLongPathNameW(path, buf, (uint)buf.Capacity);
+            if (len == 0)
+            {
+                throw new InvalidOperationException("GetLongPathNameW failed with Win32 error " + Marshal.GetLastWin32Error());
+            }
+            if (len >= (uint)buf.Capacity)
+            {
+                if (len > 32768)
+                {
+                    throw new InvalidOperationException("Long path exceeds supported length.");
+                }
+                buf = new StringBuilder((int)len + 1);
+                len = GetLongPathNameW(path, buf, (uint)buf.Capacity);
+                if (len == 0 || len >= (uint)buf.Capacity)
+                {
+                    throw new InvalidOperationException("GetLongPathNameW failed on resize with Win32 error " + Marshal.GetLastWin32Error());
+                }
+            }
+            return buf.ToString(0, (int)len);
+        }
+
+        public static string GetFinalPath(string path)
+        {
+            IntPtr handle = CreateFileW(
+                path,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_ALL,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                IntPtr.Zero);
+            if (handle == IntPtr.Zero || handle == INVALID_HANDLE_VALUE)
+            {
+                throw new InvalidOperationException("CreateFileW failed with Win32 error " + Marshal.GetLastWin32Error());
+            }
+            try
+            {
+                StringBuilder buf = new StringBuilder(512);
+                uint len = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Capacity, FILE_NAME_NORMALIZED);
+                if (len == 0)
+                {
+                    throw new InvalidOperationException("GetFinalPathNameByHandleW failed with Win32 error " + Marshal.GetLastWin32Error());
+                }
+                if (len >= (uint)buf.Capacity)
+                {
+                    if (len > 32768)
+                    {
+                        throw new InvalidOperationException("Final path exceeds supported length.");
+                    }
+                    buf = new StringBuilder((int)len + 1);
+                    len = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Capacity, FILE_NAME_NORMALIZED);
+                    if (len == 0 || len >= (uint)buf.Capacity)
+                    {
+                        throw new InvalidOperationException("GetFinalPathNameByHandleW failed on resize with Win32 error " + Marshal.GetLastWin32Error());
+                    }
+                }
+                return buf.ToString(0, (int)len);
+            }
+            finally
+            {
+                CloseHandle(handle);
+            }
+        }
+    }
+}
+'@
+    }
+}
+
+function Assert-LocalPathSyntax([string]$Path, [bool]$ForbidTilde) {
+    if ([string]::IsNullOrWhiteSpace($Path) -or $Path.Contains([char]0)) {
+        throw 'Temporary directory path is empty or contains NUL.'
+    }
+    if ($Path -notmatch '\A[A-Za-z]:\\.+\z') {
+        throw 'Temporary directory must be an absolute drive-letter path.'
+    }
+    if ($Path.Substring(2).Contains(':')) {
+        throw 'Temporary directory must not contain alternate stream colons.'
+    }
+    if ($Path -notmatch '\A[\x20-\x7E]+\z') {
+        throw 'Temporary directory must contain only printable ASCII characters.'
+    }
+    if ($ForbidTilde -and $Path.Contains('~')) {
+        throw 'Temporary directory must not contain a tilde or 8.3 alias.'
+    }
+    foreach ($seg in $Path.Substring(3).Split([char[]]@('\'))) {
+        if ([string]::IsNullOrEmpty($seg) -or $seg -eq '.' -or $seg -eq '..') {
+            throw 'Temporary directory contains an empty or traversal segment.'
+        }
+    }
+}
+
+function Resolve-ValidatedLocalTempDir([string]$Candidate) {
+    if ([string]::IsNullOrWhiteSpace($Candidate)) {
+        throw 'Temporary directory candidate is empty.'
+    }
+    Initialize-NativePathHelper
+    $normalized = $Candidate.Replace('/', '\').TrimEnd('\')
+    Assert-LocalPathSyntax $normalized $false
+    if (!(Test-Path -LiteralPath $normalized -PathType Container)) {
+        throw 'Temporary directory does not exist.'
+    }
+
+    $longPath = [AntiviRustCi.NativePath]::GetLongPath($normalized).TrimEnd('\')
+    Assert-LocalPathSyntax $longPath $true
+    $driveRoot = $longPath.Substring(0, 3)
+    if ([System.IO.DriveInfo]::new($driveRoot).DriveType -ne [System.IO.DriveType]::Fixed) {
+        throw 'Temporary directory must reside on a fixed local drive.'
+    }
+
+    $disallowedAttrs = [int64]0x00441400
+    $part = $driveRoot
+    foreach ($seg in $longPath.Substring(3).Split([char[]]@('\'))) {
+        $part = Join-Path $part $seg
+        $attrs = [int64][System.IO.File]::GetAttributes($part)
+        if (($attrs -band $disallowedAttrs) -ne 0) {
+            throw 'Temporary directory path contains a reparse or offline segment.'
+        }
+    }
+
+    $rawFinal = [AntiviRustCi.NativePath]::GetFinalPath($longPath)
+    if (!$rawFinal.StartsWith('\\?\', [StringComparison]::Ordinal) -or
+        $rawFinal.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Temporary directory resolved to a non-local path.'
+    }
+    $finalPath = $rawFinal.Substring(4).TrimEnd('\')
+    Assert-LocalPathSyntax $finalPath $true
+    if (!$finalPath.Equals($longPath, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Temporary directory resolved through an alias or reparse point.'
+    }
+    return $finalPath
+}
+
 function Parse-JsonLines([object[]]$Lines) {
     if ($null -eq $Lines -or $Lines.Count -eq 0) {
         throw 'Empty JSON output received.'
@@ -133,21 +312,46 @@ try {
     Write-Output 'Inspect smoke check passed.'
 
     # 2. Benign text-only Ground/Renamer pair vs false positives in fresh runner temp.
-    $baseTemp = if (![string]::IsNullOrWhiteSpace($env:RUNNER_TEMP) -and (Test-Path -LiteralPath $env:RUNNER_TEMP -PathType Container)) {
-        $env:RUNNER_TEMP
-    } else {
-        [System.IO.Path]::GetTempPath()
-    }
-    if ($baseTemp -match '~[0-9a-fA-F]{1,4}(\\|/|$)') {
-        $fso = New-Object -ComObject Scripting.FileSystemObject
-        $baseTemp = $fso.GetFolder($baseTemp).Path
-        if ($baseTemp -match '~[0-9a-fA-F]{1,4}(\\|/|$)') {
-            throw 'Temporary directory still contains an 8.3 short name segment.'
+    if (![string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {
+        $runnerRoot = Resolve-ValidatedLocalTempDir $env:RUNNER_TEMP
+        $baseTemp = $runnerRoot
+        if (![string]::IsNullOrWhiteSpace($env:TEMP)) {
+            $rawEnvTemp = $env:TEMP.Replace('/', '\').TrimEnd('\')
+            $envTempOk = $rawEnvTemp -match '\A[A-Za-z]:\\.+\z' -and
+                !$rawEnvTemp.Contains([char]0) -and
+                !$rawEnvTemp.Substring(2).Contains(':') -and
+                $rawEnvTemp -match '\A[\x20-\x7E]+\z' -and
+                (Test-Path -LiteralPath $rawEnvTemp -PathType Container)
+            if ($envTempOk) {
+                $badSeg = $false
+                foreach ($seg in $rawEnvTemp.Substring(3).Split([char[]]@('\'))) {
+                    if ([string]::IsNullOrEmpty($seg) -or $seg -eq '.' -or $seg -eq '..') {
+                        $badSeg = $true
+                        break
+                    }
+                }
+                if (!$badSeg) {
+                    $longEnvTemp = [AntiviRustCi.NativePath]::GetLongPath($rawEnvTemp).TrimEnd('\')
+                    if ($longEnvTemp.Equals($runnerRoot, [StringComparison]::OrdinalIgnoreCase) -or
+                        $longEnvTemp.StartsWith($runnerRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                        $baseTemp = Resolve-ValidatedLocalTempDir $longEnvTemp
+                    }
+                }
+            }
         }
+    } else {
+        $baseTemp = Resolve-ValidatedLocalTempDir ([System.IO.Path]::GetTempPath())
     }
     $tempName = 'avrust-smoke-' + ([guid]::NewGuid().ToString('N'))
     $tempDir = Join-Path $baseTemp $tempName
-    [void](New-Item -ItemType Directory -Path $tempDir)
+    if (Test-Path -LiteralPath $tempDir) {
+        throw 'Smoke test directory already exists.'
+    }
+    [void](New-Item -ItemType Directory -Path $tempDir -ErrorAction Stop)
+    $resolvedSmokeDir = Resolve-ValidatedLocalTempDir $tempDir
+    if (!$resolvedSmokeDir.Equals($tempDir, [StringComparison]::Ordinal)) {
+        throw 'Smoke test directory canonical path mismatch.'
+    }
     $normTemp = Normalize-Dir $tempDir
     $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
@@ -243,8 +447,11 @@ try {
     Write-Output 'Recovery plan smoke check passed.'
     Write-Output 'Isolated CI smoke test passed.'
 } finally {
-    if (![string]::IsNullOrEmpty($tempDir) -and (Test-Path -LiteralPath $tempDir)) {
-        Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+    if (![string]::IsNullOrEmpty($tempDir) -and (Test-Path -LiteralPath $tempDir -PathType Container)) {
+        $cleanupAttrs = [int64][System.IO.File]::GetAttributes($tempDir)
+        if (($cleanupAttrs -band 0x0400) -eq 0) {
+            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
     Pop-Location
 }
